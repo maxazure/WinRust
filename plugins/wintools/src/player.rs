@@ -335,7 +335,11 @@ pub fn srt(text: &str) -> Vec<Cue> {
 
 /// The entries of an .m3u list; relative ones start at the list's folder.
 pub fn m3u(text: &str, dir: &Path) -> Vec<PathBuf> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://")).map(|l| dir.join(l)).collect()
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains("://")).map(|l| {
+        // Match open()'s path even for ..\Music\track.mp3, without requiring the track to exist.
+        let path = dir.join(l);
+        std::path::absolute(&path).unwrap_or(path)
+    }).collect()
 }
 
 fn player() -> Option<IMFPMediaPlayer> {
@@ -1439,13 +1443,21 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_parent_relative_track_keeps_the_playlist() {
+        let files = m3u("..\\Music\\a.mp3\nb.mp3\n", Path::new(r"D:\Playlists"));
+        let opened = std::path::absolute(&files[0]).unwrap();
+        assert_eq!(opened, Path::new(r"D:\Music\a.mp3"));
+        assert_eq!(neighbour(&files, &opened, 1), Some(PathBuf::from(r"D:\Playlists\b.mp3")));
+    }
+
+    #[test]
     fn playlist_wraps_and_skips_other_files() {
         let f = |n: &str| PathBuf::from(n);
         let all = vec![f("b.MP3"), f("a.mp4"), f("c.txt")];
         assert_eq!(neighbour(&all, &f("b.MP3"), 1), Some(f("a.mp4")));
         assert_eq!(neighbour(&all, &f("a.mp4"), -1), Some(f("b.MP3")));
         assert_eq!(neighbour(&all, &f("z"), 1), None);
-        assert_eq!(m3u("#EXTM3U\r\na.mp3\r\nhttp://x/y\r\n", &f("d")), [f("d").join("a.mp3")]);
+        assert_eq!(m3u("#EXTM3U\r\na.mp3\r\nhttp://x/y\r\n", &f("d")), [std::path::absolute("d/a.mp3").unwrap()]);
         assert_eq!(clock(3723 * TICKS), "1:02:03");
     }
 }
