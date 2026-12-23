@@ -91,7 +91,10 @@ pub fn selected_index() -> usize {
 }
 
 pub fn select_monitor(i: usize) {
-    SEL.set(i);
+    // Both the picker and the arrangement use this. Keep and revert still need the original display.
+    if crate::APP.with_borrow(|a| a.pending == 0) {
+        SEL.set(i);
+    }
 }
 
 fn blank() -> DEVMODEW {
@@ -177,7 +180,8 @@ pub fn set_orientation(o: u32, save: bool) -> bool {
 
 /// The test run refuses a mode the driver cannot set before anything on the screen changes.
 fn change(d: &DEVMODEW, save: bool) -> bool {
-    let name = dev_ptr(&dev());
+    let device = dev(); // keep the device name alive through both calls
+    let name = dev_ptr(&device);
     unsafe {
         ChangeDisplaySettingsExW(name, d, null_mut(), CDS_TEST, null()) == DISP_CHANGE_SUCCESSFUL
             && ChangeDisplaySettingsExW(name, d, null_mut(), if save { CDS_UPDATEREGISTRY } else { CDS_FULLSCREEN }, null()) == DISP_CHANGE_SUCCESSFUL
@@ -466,6 +470,19 @@ pub fn set_hdr(on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_selection_waits_for_display_confirmation() {
+        select_monitor(1);
+        for seconds in [15, 1] {
+            crate::APP.with_borrow_mut(|a| a.pending = seconds);
+            select_monitor(0);
+            assert_eq!(SEL.get(), 1);
+        }
+        crate::APP.with_borrow_mut(|a| a.pending = 0);
+        select_monitor(0);
+        assert_eq!(SEL.get(), 0);
+    }
 
     #[test]
     fn scale_steps_are_relative_to_the_recommended_one() {
