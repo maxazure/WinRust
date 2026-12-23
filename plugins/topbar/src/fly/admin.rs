@@ -104,16 +104,33 @@ pub(crate) fn start_admin_key(msg: &MSG) -> bool {
     let held = |key: u16| unsafe { GetKeyState(key as i32) < 0 };
     if !chord(held(VK_CONTROL), held(VK_SHIFT), [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(held)) { return false; }
     if msg.lParam & (1 << 30) != 0 { return true; }
-    let index = match enter_target(FH.get()) {
-        Act::Fav(ai) => Some(ai),
-        Act::App(i) => filtered().get(i).copied(),
-        _ => None,
+    let target = if crate::mac() {
+        enter_target(FH.get())
+    } else {
+        // A group or power menu obscures the selection behind it.
+        if OPEN_PIN_GROUP.get().is_some() || POWER_MENU.get() { return true; }
+        let Some(target) = start_sel_target() else { return true };
+        target
     };
-    let Some(app) = index.and_then(|i| APPS.lock().unwrap().get(i).cloned()) else { return true };
-    if let Some(admin) = Launcher::for_app(app.path, &app.path_str) {
+    if let Some(admin) = admin_launcher(target) {
         admin.launch();
     }
     true
+}
+
+fn admin_launcher(target: Act) -> Option<Launcher> {
+    let index = match target {
+        Act::PinItem(i) => {
+            let item = lock_pins().items.get(i).cloned()?;
+            let crate::start_pins::StartItem::App(path) = item else { return None };
+            return Launcher::for_app(wide(&path), &path);
+        }
+        Act::Fav(ai) => ai,
+        Act::App(i) => *filtered().get(i)?,
+        _ => return None,
+    };
+    let app = lock_apps().get(index).cloned()?;
+    Launcher::for_app(app.path, &app.path_str)
 }
 
 #[cfg(test)]

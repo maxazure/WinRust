@@ -133,45 +133,25 @@ pub(in crate::fly) fn move_start_sel(w: i32, wp: usize) -> bool {
     true
 }
 
-pub(in crate::fly) unsafe fn activate_start_sel(w: i32) -> bool {
-    // Win7: sel is a row index (0..N in the left-column linear list).
+// Windows-style Start numbers pins and filtered apps together for both Enter keys.
+fn selected_row(sel: usize, pins: usize) -> Act {
+    if sel < pins { Act::PinItem(sel) } else { Act::App(sel - pins) }
+}
+
+pub(in crate::fly) fn start_sel_target() -> Option<Act> {
     if style() == i18n::style::Style::Win7 {
-        let (pin_n, total) = win7_rows();
-        if total == 0 {
-            return false;
-        }
-        let sel = SEL.get().min(total - 1);
-        if sel < pin_n {
-            // Activate pinned item: open its app or group.
-            let item = lock_pins().items.get(sel).cloned();
-            match item {
-                Some(crate::start_pins::StartItem::App(path)) => {
-                    launch_path(&path);
-                    return true;
-                }
-                Some(crate::start_pins::StartItem::Group { .. }) => {
-                    // Enter on a group row opens the group card, as in the other styles; Start stays open.
-                    open_pin_group_at(sel, win7::left_row(sel, SCROLL_Y.get()));
-                    return false;
-                }
-                _ => { return false; }
-            }
-        } else {
-            // Launch from filtered list.
-            let ai = sel - pin_n;
-            if launch(ai) {
-                return true;
-            }
-            return false;
-        }
+        let (pins, total) = win7_rows();
+        return Some(selected_row(SEL.get().min(total.checked_sub(1)?), pins));
     }
-    let query_empty = QUERY.with_borrow(|q| q.is_empty());
-    let pin_count = visible_pin_count(query_empty);
-    let sel = SEL.get();
-    if sel < pin_count {
-        activate_pin_item(w, sel)
-    } else {
-        launch(sel - pin_count)
+    let pins = visible_pin_count(QUERY.with_borrow(|q| q.is_empty()));
+    Some(selected_row(SEL.get(), pins))
+}
+
+pub(in crate::fly) unsafe fn activate_start_sel(w: i32) -> bool {
+    match start_sel_target() {
+        Some(Act::PinItem(i)) => activate_pin_item(w, i),
+        Some(Act::App(i)) => launch(i),
+        _ => false,
     }
 }
 
@@ -199,7 +179,11 @@ pub(super) unsafe fn activate_pin_item(w: i32, idx: usize) -> bool {
             true
         }
         Some(crate::start_pins::StartItem::Group { .. }) => {
-            let from = pin_tile_rect(w, idx).unwrap_or_else(|| r(w / 2 - 44, list_y(), w / 2 + 44, list_y() + PIN_H));
+            let from = if style() == i18n::style::Style::Win7 {
+                win7::left_row(idx, SCROLL_Y.get())
+            } else {
+                pin_tile_rect(w, idx).unwrap_or_else(|| r(w / 2 - 44, list_y(), w / 2 + 44, list_y() + PIN_H))
+            };
             open_pin_group_at(idx, from);
             false
         }
@@ -214,3 +198,11 @@ pub(in crate::fly) unsafe fn open_pin_group_at(idx: usize, from: RECT) {
     cancel_group_rename(FH.get());
 }
 
+#[test]
+fn enter_counts_only_visible_pins_before_app_rows() {
+    assert!(matches!(selected_row(0, 4), Act::PinItem(0)));
+    assert!(matches!(selected_row(3, 4), Act::PinItem(3)));
+    assert!(matches!(selected_row(4, 4), Act::App(0)));
+    assert!(matches!(selected_row(6, 4), Act::App(2)));
+    assert!(matches!(selected_row(2, 0), Act::App(2)));
+}
