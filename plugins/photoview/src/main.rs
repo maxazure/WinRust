@@ -42,6 +42,7 @@ struct App {
     files: Vec<PathBuf>,
     idx: usize,
     img: Option<Arc<decode::Img>>,
+    shown: bool, // WM_IMG can arrive before the first paint of the selected file.
     note: String,
     zoom: Option<f64>, // None = fit
     off: (f64, f64),
@@ -76,15 +77,27 @@ fn open(hwnd: HWND, path: &Path) {
     load(hwnd);
 }
 
+impl App {
+    fn begin_load(&mut self) -> Option<PathBuf> {
+        (self.img, self.shown) = (None, false);
+        (self.zoom, self.off) = (None, (0.0, 0.0));
+        self.small.clear();
+        self.immediate_hq = true;
+        self.note = "...".into();
+        self.files.get(self.idx).cloned()
+    }
+
+    fn shown_path(&self) -> Option<&PathBuf> {
+        if !self.shown { return None; }
+        self.files.get(self.idx)
+    }
+}
+
 fn load(hwnd: HWND) {
     cancel_hq(hwnd);
-    let Some(path) = APP.with_borrow_mut(|a| {
-        (a.zoom, a.off) = (None, (0.0, 0.0));
-        a.small.clear();
-        a.immediate_hq = true;
-        a.note = "...".into();
-        a.files.get(a.idx).cloned()
-    }) else {
+    let Some(path) = APP.with_borrow_mut(App::begin_load) else {
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        title(hwnd);
         return;
     };
     let g = GEN.fetch_add(1, Relaxed) + 1;
@@ -266,13 +279,13 @@ fn wanted_scale(a: &App, cw: i32, ch: i32) -> Option<(cache::ScaleKey, BlitRect,
     }
 }
 
-unsafe fn blit_dib(mem: HDC, sw: i32, sh: i32, px: &[u8], dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_x: i32, src_y_gdi: i32, src_w: i32, src_h: i32) {
+unsafe fn blit_dib(mem: HDC, sw: i32, sh: i32, px: &[u8], dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_x: i32, src_y_gdi: i32, src_w: i32, src_h: i32) -> bool {
     unsafe {
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: sw, biHeight: -sh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
         SetStretchBltMode(mem, COLORONCOLOR as _);
         SetBrushOrgEx(mem, 0, 0, null_mut());
-        StretchDIBits(mem, dst_x, dst_y, dst_w, dst_h, src_x, src_y_gdi, src_w, src_h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+        StretchDIBits(mem, dst_x, dst_y, dst_w, dst_h, src_x, src_y_gdi, src_w, src_h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY) > 0
     }
 }
 
@@ -291,6 +304,7 @@ unsafe fn paint(hwnd: HWND) {
         DeleteObject(b as _);
         let mut start_hq: Option<(Arc<decode::Img>, cache::ScaleKey)> = None;
         let mut arm_timer = false;
+        let mut drew_image = false;
         APP.with_borrow_mut(|a| {
             if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
                 let Some(i) = a.img.clone() else { return };
@@ -299,22 +313,22 @@ unsafe fn paint(hwnd: HWND) {
                     if let Some(p) = a.small.get(key) {
                         if is_full {
                             if let Some(fr) = clip_blit(cw, ch, key.dst_w, key.dst_h, x, y, 1.0, 1.0) {
-                                blit_dib(mem, key.dst_w, key.dst_h, p, fr.dst_x, fr.dst_y, fr.dst_w, fr.dst_h, fr.src_x, fr.gdi_src_y(key.dst_h), fr.src_w, fr.src_h);
+                                drew_image = blit_dib(mem, key.dst_w, key.dst_h, p, fr.dst_x, fr.dst_y, fr.dst_w, fr.dst_h, fr.src_x, fr.gdi_src_y(key.dst_h), fr.src_w, fr.src_h);
                             }
                         } else {
-                            blit_dib(mem, key.dst_w, key.dst_h, p, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, key.dst_w, key.dst_h);
+                            drew_image = blit_dib(mem, key.dst_w, key.dst_h, p, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, key.dst_w, key.dst_h);
                         }
                         return;
                     }
                     // Instant preview while WIC refines off the UI thread.
                     if r.src_w >= 32768 || r.src_h >= 32768 || r.dst_w >= 32768 || r.dst_h >= 32768 {
                         nearest_sample(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, r.dst_w, r.dst_h, &mut a.scratch);
-                        blit_dib(mem, r.dst_w, r.dst_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.dst_w, r.dst_h);
+                        drew_image = blit_dib(mem, r.dst_w, r.dst_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.dst_w, r.dst_h);
                     } else if i.w > r.src_w * 2 {
                         decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
-                        blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
+                        drew_image = blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
                     } else {
-                        blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(i.h), r.src_w, r.src_h);
+                        drew_image = blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(i.h), r.src_w, r.src_h);
                     }
                     if a.pending_scale != Some(key) {
                         if a.immediate_hq {
@@ -328,9 +342,9 @@ unsafe fn paint(hwnd: HWND) {
                 } else if let Some(r) = clip_blit(cw, ch, i.w, i.h, x, y, z, z) {
                     if i.w > r.src_w * 2 {
                         decode::crop_bgra(&i.bgra, i.w, r.src_x, r.src_y, r.src_w, r.src_h, &mut a.scratch);
-                        blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
+                        drew_image = blit_dib(mem, r.src_w, r.src_h, &a.scratch, r.dst_x, r.dst_y, r.dst_w, r.dst_h, 0, 0, r.src_w, r.src_h);
                     } else {
-                        blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(i.h), r.src_w, r.src_h);
+                        drew_image = blit_dib(mem, i.w, i.h, &i.bgra, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(i.h), r.src_w, r.src_h);
                     }
                 }
             } else {
@@ -347,7 +361,9 @@ unsafe fn paint(hwnd: HWND) {
         } else if arm_timer {
             SetTimer(hwnd, TIMER_HQ, HQ_DELAY_MS, None);
         }
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        if BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY) != 0 && drew_image {
+            APP.with_borrow_mut(|a| a.shown = true);
+        }
         SelectObject(mem, old);
         DeleteObject(bmp as _);
         DeleteDC(mem);
@@ -355,9 +371,9 @@ unsafe fn paint(hwnd: HWND) {
     }
 }
 
-/// Moves the current file to the Recycle Bin (Explorer asks first) and shows the next picture.
+/// Recycle only a picture the user has seen. Windows may delete it without a confirmation dialog.
 fn delete_current(hwnd: HWND) {
-    let Some(p) = APP.with_borrow(|a| a.files.get(a.idx).cloned()) else { return };
+    let Some(p) = APP.with_borrow(|a| a.shown_path().cloned()) else { return };
     let mut from = wide(&p.to_string_lossy());
     from.push(0); // the list ends with a double NUL
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
@@ -366,7 +382,6 @@ fn delete_current(hwnd: HWND) {
         APP.with_borrow_mut(|a| {
             a.files.remove(a.idx);
             a.idx = a.idx.min(a.files.len().saturating_sub(1));
-            a.img = None;
         });
         load(hwnd);
     }
@@ -638,6 +653,27 @@ mod tests {
     use winrust_common::shortcuts::{defaults, Action, Shortcut};
 
     #[test]
+    fn delete_waits_for_the_selected_photo_to_be_painted() {
+        let pixel = || Arc::new(decode::Img { w: 1, h: 1, bgra: vec![0; 4] });
+        let mut a = App {
+            files: vec!["first.jpg".into(), "second.jpg".into()],
+            img: Some(pixel()), shown: true, ..App::default()
+        };
+        assert_eq!(a.shown_path(), Some(&a.files[0]));
+        a.idx = 1;
+        assert_eq!(a.begin_load(), Some(a.files[1].clone()));
+        assert!(a.img.is_none()); // can't rotate the old picture while the new one loads
+        assert_eq!(a.shown_path(), None);
+        a.img = Some(pixel()); // decoded but not yet painted
+        assert_eq!(a.shown_path(), None);
+        a.shown = true;
+        assert_eq!(a.shown_path(), Some(&a.files[1]));
+        a.idx = 0;
+        a.begin_load();
+        assert_eq!(a.shown_path(), None);
+    }
+
+    #[test]
     fn navigation_alternatives_ignore_other_tools_shortcuts() {
         let t = defaults();
         // Explorer uses Space and Backspace, WizTree uses Backspace — PhotoView alternatives still work
@@ -747,19 +783,7 @@ mod tests {
         };
         let blit = |mem: HDC, cw: i32, ch: i32, sw: i32, sh: i32, px: &[u8], x: f64, y: f64, z: f64| unsafe {
             let r = clip_blit(cw, ch, sw, sh, x, y, z, z).expect("visible slice");
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: sw,
-                biHeight: -sh,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..std::mem::zeroed()
-            };
-            SetStretchBltMode(mem, COLORONCOLOR as _);
-            SetBrushOrgEx(mem, 0, 0, null_mut());
-            StretchDIBits(mem, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(sh), r.src_w, r.src_h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+            assert!(blit_dib(mem, sw, sh, px, r.dst_x, r.dst_y, r.dst_w, r.dst_h, r.src_x, r.gdi_src_y(sh), r.src_w, r.src_h));
         };
 
         // 37535x16 solid green at 109.25% (COLORONCOLOR blanks this unclipped)
