@@ -124,8 +124,31 @@ name = Screenshot %Y-%m-%d %H-%M-%S
 # link = attachments.0.url
 ";
 
-fn shot_text() -> String {
-    std::fs::read_to_string(shot::cfg_file()).unwrap_or_else(|_| SHOT_TEMPLATE.replace('\n', "\r\n"))
+fn create_shot_file(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::File::create_new(file)?.write_all(text.as_bytes())
+}
+
+fn save_shot_folder(file: &std::path::Path, folder: &str) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    match std::fs::read_to_string(file) {
+        // A UTF-16 file without a BOM may also be valid UTF-8 with embedded NULs.
+        Ok(text) if text.contains('\0') => Err(ErrorKind::InvalidData.into()),
+        Ok(text) => std::fs::write(file, shotcfg::with_line(&text, "folder", folder)),
+        Err(e) if e.kind() == ErrorKind::NotFound => create_shot_file(file, &shotcfg::with_line(SHOT_TEMPLATE, "folder", folder)),
+        Err(e) => Err(e),
+    }
+}
+
+unsafe fn shot_error(error: std::io::Error) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
+    let msg = t!("Не удалось обновить topbar-shot.txt", "Could not update topbar-shot.txt",
+        ja: "topbar-shot.txt を更新できませんでした", pt: "Não foi possível atualizar topbar-shot.txt",
+        zh: "无法更新 topbar-shot.txt", cs: "Soubor topbar-shot.txt se nepodařilo aktualizovat",
+        es: "No se pudo actualizar topbar-shot.txt", de: "topbar-shot.txt konnte nicht aktualisiert werden",
+        fr: "Impossible de mettre à jour topbar-shot.txt", tr: "topbar-shot.txt güncellenemedi",
+        tw: "無法更新 topbar-shot.txt", ko: "topbar-shot.txt를 업데이트할 수 없습니다", uk: "Не вдалося оновити topbar-shot.txt");
+    MessageBoxW(WIN.get(), wide(&format!("{msg}\n{error}")).as_ptr(), wide("WinRust").as_ptr(), MB_ICONWARNING);
 }
 
 /// Opens the tray hide list (one exe name or icon GUID per line) in Notepad, writing a template on first use.
@@ -141,8 +164,11 @@ pub(super) unsafe fn edit_hide_file() {
 /// Opens topbar-shot.txt in Notepad, in the user's own session (the bar runs elevated).
 unsafe fn edit_shot_file() {
     let file = shot::cfg_file();
-    if !file.is_file() {
-        let _ = std::fs::write(&file, shot_text());
+    if let Err(e) = create_shot_file(&file, &SHOT_TEMPLATE.replace('\n', "\r\n")) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            shot_error(e);
+            return;
+        }
     }
     let notepad = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join(r"System32\notepad.exe");
     i18n::launch::executable_args(&notepad, &[&file.to_string_lossy()]);
@@ -193,7 +219,9 @@ pub(super) unsafe fn shot_rows() -> Vec<Row> {
         }),
         Row::new(t!("Папка", "Folder", ja: "フォルダー", pt: "Pasta", zh: "文件夹", tw: "資料夾", uk: "Тека"), Kind::Action, |_| {
             if let Some(path) = pick_folder(WIN.get()) {
-                let _ = std::fs::write(shot::cfg_file(), shotcfg::with_line(&shot_text(), "folder", &path));
+                if let Err(e) = save_shot_folder(&shot::cfg_file(), &path) {
+                    shot_error(e);
+                }
             }
         }).hint(shot::folder(&c).to_string_lossy()),
         Row::new(t!("Шаблон имени и загрузка (текстовый файл)", "Name template and upload (text file)", ja: "ファイル名とアップロード (テキスト)", pt: "Nome do arquivo e envio (arquivo de texto)", zh: "文件名模板与上传（文本文件）", tw: "檔名範本與上傳（文字檔）", uk: "Шаблон імені та завантаження (текстовий файл)"), Kind::Action, |_| edit_shot_file()).hint(if c.name.is_empty() { shotcfg::DEFAULT_NAME.to_string() } else { c.name.clone() }),
@@ -210,4 +238,39 @@ pub(super) unsafe fn shot_rows() -> Vec<Row> {
     let url = if c.url.is_empty() { t!("Адрес не задан (в текстовом файле)", "No address yet (in the text file)", ja: "URL 未設定 (テキストファイル)", pt: "Sem endereço (no arquivo de texto)", zh: "未设置网址（见文本文件）", tw: "尚未設定網址（見文字檔）", uk: "Адресу не задано (у текстовому файлі)").to_string() } else { c.url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_string() };
     v.push(toggle(t!("Загружать каждый снимок", "Upload every screenshot", ja: "撮影のたびにアップロード", pt: "Enviar cada captura", zh: "每次截图后上传", tw: "每次截圖後上傳", uk: "Завантажувати кожен знімок"), !on(Opt::ShotUpload), || flip(Opt::ShotUpload)).hint(url));
     v
+}
+
+#[test]
+fn folder_change_preserves_existing_settings_and_rejects_unreadable_text() {
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("topbar-shot-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("topbar-shot.txt");
+    let folder = r"D:\Shots";
+    save_shot_folder(&file, folder).unwrap();
+    let template = fs::read_to_string(&file).unwrap();
+    assert!(template.contains("name = Screenshot"));
+    assert!(template.contains(r"folder = D:\Shots"));
+
+    let settings = "url = custom\r\nheader.X = keep\r\nname = my shot\r\n";
+    fs::write(&file, format!("{settings}folder = old\r\n")).unwrap();
+    save_shot_folder(&file, folder).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), format!("{settings}folder = {folder}\r\n"));
+
+    for share in [0, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ] {
+        let before = fs::read(&file).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(share).open(&file).unwrap();
+        assert!(save_shot_folder(&file, "another").is_err());
+        drop(lock);
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    for bytes in [b"\xff\xfeu\0".as_slice(), b"u\0r\0l\0"] {
+        fs::write(&file, bytes).unwrap();
+        assert_eq!(save_shot_folder(&file, folder).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
