@@ -145,9 +145,14 @@ fn preview_worker() -> &'static mpsc::Sender<PreviewReq> {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             for req in rx {
                 if req.seq != PREVIEW_GEN.load(Ord::Relaxed) { continue; }
-                let bmp = sh::image(&req.path, req.px).unwrap_or(0);
-                if req.seq != PREVIEW_GEN.load(Ord::Relaxed) { drop_bitmap(bmp); continue; }
-                let dims = picture_dims(&req.path);
+                // Both the shell thumbnail and the dimension readers can download a placeholder (#1624).
+                let (bmp, dims) = if preview::local_file(&req.path) {
+                    let bmp = sh::image(&req.path, req.px).unwrap_or(0);
+                    if req.seq != PREVIEW_GEN.load(Ord::Relaxed) { drop_bitmap(bmp); continue; }
+                    (bmp, picture_dims(&req.path))
+                } else {
+                    (0, None) // complete the request so the pane falls back to the type icon
+                };
                 let res = Preview { seq: req.seq, path: req.path, px: req.px, bmp, dims };
                 match PREVIEW_DONE.lock() {
                     Ok(mut done) => { if let Some(old) = done.replace(res) { drop_bitmap(old.bmp); } }
