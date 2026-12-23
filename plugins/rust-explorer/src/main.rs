@@ -82,6 +82,7 @@ use rowicons::*;
 use finding::*;
 use edits::*;
 
+const RESORT_TIMER: usize = 13; // debounce folder-size updates independently of the shell move poll (#1615)
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
 const CLR_NONE: isize = 0xFFFF_FFFF; // list background / text background: let the parent's wallpaper show through
@@ -575,7 +576,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if !desk() && !ui::searching() {
                             ui::folder_size_fits(main, n);
                             // sorted by Size: sort again once the burst of sizes settles, with the same items selected
-                            if SORT_COL.load(Relaxed) == 3 { SetTimer(h, 12, 120, None); }
+                            if SORT_COL.load(Relaxed) == 3 { SetTimer(h, RESORT_TIMER, 120, None); }
                         }
                         details::refresh();
                     }
@@ -681,10 +682,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             wm::WM_CLIPCUE => { clipcue::refresh(); 0 }
             WM_TIMER if wp == MOVE_TIMER => { finish_move(h); 0 }
             WM_TIMER if !desk() && wp == 11 => { refresh_if_changed(h); 0 }
-            WM_TIMER if !desk() && wp == 12 => {
-                KillTimer(h, 12);
+            WM_TIMER if !desk() && wp == RESORT_TIMER => {
+                KillTimer(h, RESORT_TIMER);
                 // a name box was open: try again shortly
-                if SORT_COL.load(Relaxed) == 3 && !resort_by_size(ST.with_borrow(|st| st.list)) { SetTimer(h, 12, 300, None); }
+                if SORT_COL.load(Relaxed) == 3 && !resort_by_size(ST.with_borrow(|st| st.list)) { SetTimer(h, RESORT_TIMER, 300, None); }
                 0
             }
             // waits out a drag or an open name box
@@ -985,6 +986,11 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn size_resort_and_move_poll_use_distinct_timers() {
+        assert_ne!(super::RESORT_TIMER, super::MOVE_TIMER);
+    }
+
     #[test]
     fn copy_as_path_quotes_each_on_its_own_line() {
         assert_eq!(super::path_text(&[r"C:\a b\x.txt".into(), r"C:\y".into()]), "\"C:\\a b\\x.txt\"\r\n\"C:\\y\"");
