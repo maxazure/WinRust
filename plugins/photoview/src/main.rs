@@ -8,6 +8,7 @@ mod album;
 mod cache;
 mod decode;
 mod frame;
+mod loader;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -27,14 +28,13 @@ use windows_sys::Win32::{
 };
 
 pub const EXTS: [&str; 11] = winrust_common::assoc::PV_EXTS;
-const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Img, String>)>
+const WM_IMG: u32 = WM_APP + 1; // the decoder has a result ready
 const WM_SCALED: u32 = WM_APP + 2; // lparam = Box<(u32, cache::ScaleKey, Vec<u8>)>
 const TIMER_HQ: usize = 1;
 const HQ_DELAY_MS: u32 = 80;
 const FULL_SCALE_MAX_PIXELS: i64 = 4_000_000; // <= 16 MB caches full downscaled copy for instant panning
 const BG: [u8; 3] = [24, 22, 22]; // BGR of rgb(22, 22, 24), the shared graphite
 
-static GEN: AtomicU32 = AtomicU32::new(0); // newest load; older decodes that finish late are dropped
 static SCALE_GEN: AtomicU32 = AtomicU32::new(0); // newest HQ scale; older results are dropped
 
 #[derive(Default)]
@@ -87,13 +87,7 @@ fn load(hwnd: HWND) {
     }) else {
         return;
     };
-    let g = GEN.fetch_add(1, Relaxed) + 1;
-    let h = hwnd as isize;
-    std::thread::spawn(move || {
-        decode::com_init();
-        let r = decode::decode(&path.to_string_lossy(), BG).map_err(|e| e.message());
-        unsafe { PostMessageW(h as HWND, WM_IMG, 0, Box::into_raw(Box::new((g, r))) as isize) };
-    });
+    loader::request(path);
     unsafe { InvalidateRect(hwnd, null(), 0) };
     title(hwnd);
 }
@@ -416,8 +410,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_IMG => {
-                let (g, r) = *Box::from_raw(lp as *mut (u32, Result<decode::Img, String>));
-                if g == GEN.load(Relaxed) {
+                if let Some(r) = loader::take_result() {
                     cancel_hq(hwnd);
                     APP.with_borrow_mut(|a| match r {
                         Ok(i) => {
@@ -587,6 +580,7 @@ fn main() {
         let p = winrust_common::place::centered(1280, 800);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() { return; }
+        loader::start(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         frame::apply(hwnd);
         ShowWindow(hwnd, SW_SHOW);

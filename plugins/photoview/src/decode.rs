@@ -34,7 +34,7 @@ fn transform(orientation: u16) -> i32 {
     }
 }
 
-pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
+pub fn decode(path: &str, bg: [u8; 3], stale: impl Fn() -> bool) -> Result<Img> {
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let dec = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -62,8 +62,14 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
             // the release build aborts on a failed allocation: refuse instead
             return Err(Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
         }
+        if stale() {
+            return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+        }
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
         src.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+        if stale() {
+            return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+        }
         for p in bgra.as_chunks_mut::<4>().0 {
             let inv = 255 - p[3] as u32; // premultiplied: result = colour + bg * (1 - alpha)
             for c in 0..3 {
@@ -178,7 +184,9 @@ mod tests {
         let p = std::env::temp_dir().join("photoview-test.png");
         std::fs::write(&p, png).unwrap();
         com_init();
-        let img = decode(p.to_str().unwrap(), [10, 20, 30]).unwrap();
+        let cancelled = decode(p.to_str().unwrap(), [10, 20, 30], || true).err().unwrap();
+        assert_eq!(cancelled.code(), windows::Win32::Foundation::E_ABORT);
+        let img = decode(p.to_str().unwrap(), [10, 20, 30], || false).unwrap();
         let _ = std::fs::remove_file(p);
         assert_eq!((img.w, img.h), (2, 1));
         assert_eq!(img.bgra[..4], [0, 0, 255, 255]); // BGRA of opaque red
