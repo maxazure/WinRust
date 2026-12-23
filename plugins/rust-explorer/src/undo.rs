@@ -461,11 +461,17 @@ fn perform_undo(h: HWND, action: &UndoAction) -> UndoOutcome {
             let mut remaining = Vec::new();
             let mut failed_text = Vec::new();
             for it in items {
-                if let Err(e) = recycle::restore(it) {
-                    failed_text.push(format!("{}: {e}", it.orig.display()));
-                    remaining.push(it.clone());
-                } else {
-                    completed.push(it.clone());
+                match recycle::restore(it) {
+                    Ok(to) => {
+                        // The original name may now belong to another file. Redo must recycle the restored one.
+                        let mut restored = it.clone();
+                        restored.orig = to;
+                        completed.push(restored);
+                    }
+                    Err(e) => {
+                        failed_text.push(format!("{}: {e}", it.orig.display()));
+                        remaining.push(it.clone());
+                    }
                 }
             }
             UndoOutcome {
@@ -720,6 +726,32 @@ mod tests {
     fn paths_compare_with_unicode_case_folding() {
         assert!(pins::same_path(Path::new(r"C:\A\файл"), Path::new(r"c:\a\ФАЙЛ")));
         assert!(!pins::same_path(Path::new(r"C:\a"), Path::new(r"C:\b")));
+    }
+
+    #[test]
+    fn recycle_redo_targets_the_name_restored_after_a_collision() {
+        let d = std::env::temp_dir().join(format!("rx-undo-recycle-{}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        let original = d.join("report.txt");
+        let restored = d.join("report (2).txt");
+        fs::write(&original, "new").unwrap();
+
+        // A synthetic $I/$R pair in the test directory, without touching the real Recycle Bin.
+        let data = d.join("$Rtest.txt");
+        fs::write(&data, "old").unwrap();
+        let name: Vec<u16> = original.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let mut info = [2u64, 3, 0].into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+        info.extend((name.len() as u32).to_le_bytes());
+        info.extend(name.into_iter().flat_map(u16::to_le_bytes));
+        fs::write(d.join("$Itest.txt"), info).unwrap();
+        let item = recycle::item_for_data(&data).unwrap();
+
+        let result = perform_undo(std::ptr::null_mut(), &UndoAction::Recycle(vec![item]));
+        let Some(UndoAction::Recycle(redo)) = result.completed else { panic!("expected redo") };
+        assert_eq!(fs::read_to_string(&original).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "old");
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(redo[0].orig, restored);
     }
 
     #[test]
